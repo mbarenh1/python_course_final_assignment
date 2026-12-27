@@ -1,4 +1,4 @@
-"""Tests for the typing game. Scores go to a temporary file, never to scores.json."""
+"""Tests for the typing game. Scores and games go to temporary files, never the real ones."""
 
 import json
 import random
@@ -12,7 +12,8 @@ from app import make_passage, missed_words, rating, score
 
 @pytest.fixture
 def client(tmp_path):
-    game.app.config.update(TESTING=True, SCORES_FILE=tmp_path / "scores.json")
+    game.app.config.update(TESTING=True, SCORES_FILE=tmp_path / "scores.json",
+                           GAMES_FILE=tmp_path / "games.jsonl")
     with game.app.test_client() as c:
         yield c
 
@@ -93,6 +94,23 @@ def test_whitespace_and_windows_newlines_are_ignored_at_the_ends():
     assert score("a b", "  a b\r\n", 10)["accuracy"] == 100.0
 
 
+def test_corrected_mistakes_lower_accuracy():
+    res = score("the cat sat", "the cat sat", 60, [(4, "b"), (7, "x")])
+    assert res["accuracy"] == round(100 * 11 / 13, 1)
+    assert res["slips"] == 2
+    assert res["gross_wpm"] > res["net_wpm"]
+    assert res["missed_words"] == [("cat", "b"), ("cat", "catx")]
+
+
+def test_slip_in_the_last_word_and_early_space():
+    assert game.slipped_words("the cat", [(6, " ")]) == [("cat", "ca␣")]
+
+
+@pytest.mark.parametrize("text", ["", "nope", "5", '[[99, "x"], [-1, "x"], ["0", "x"], [0], [true, "x"], [0, ""]]'])
+def test_malformed_slips_are_ignored(text):
+    assert game.parse_slips(text, "the cat") == []
+
+
 def test_zero_time_is_rejected():
     with pytest.raises(ValueError):
         score("x", "x", 0)
@@ -163,6 +181,15 @@ def test_result_page_shows_score_and_saves_it(client):
     assert game.load_scores()[0]["topic"] == "evolution"
 
 
+def test_result_page_counts_corrected_mistakes(client):
+    page = client.post("/result", data={
+        "passage": "the cat sat", "typed": "the cat sat", "seconds": "6", "slips": '[[4, "b"]]',
+    }).get_data(as_text=True)
+    assert "91.7%" in page
+    assert "1 mistake while typing" in page
+    assert "No mistakes" not in page
+
+
 @pytest.mark.parametrize("data", [
     {"passage": "abc", "typed": "", "seconds": "5"},
     {"passage": "abc", "typed": "abc", "seconds": "0"},
@@ -173,3 +200,56 @@ def test_incomplete_submissions_go_back_home(client, data):
     resp = client.post("/result", data=data)
     assert resp.status_code == 302
     assert game.load_scores() == []
+    assert game.load_games().empty
+
+
+# ── Progress ──────────────────────────────────────────────────────────────────
+
+def play(client, name="Tester", level="easy", seconds="6", slips="[]"):
+    return client.post("/result", data={
+        "passage": "the cat sat", "typed": "the cat sat", "seconds": seconds,
+        "level": level, "topic": "yeast", "name": name, "slips": slips,
+    })
+
+
+def test_every_game_is_saved_in_order_with_its_mistakes(client):
+    for _ in range(60):  # more than the high-score file keeps
+        play(client)
+    play(client, name=" ", slips='[[4, "b"]]')
+    games = game.load_games()
+    assert len(games) == 61
+    assert games.iloc[-1]["name"] == "Anonymous"
+    assert games.iloc[-1]["mistakes"] == [["c", "b"]]
+
+
+def test_unreadable_history_lines_are_skipped(client):
+    play(client)
+    with open(game.app.config["GAMES_FILE"], "a", encoding="utf-8") as f:
+        f.write('not json\n5\n{"name": "half a game"}\n')
+    play(client)
+    assert len(game.load_games()) == 2
+
+
+def test_progress_page_filters_games_and_summarises_them(client):
+    play(client, name="Ann", level="easy", seconds="6")    # 22 wpm
+    play(client, name="Ann", level="hard", seconds="12")   # 11 wpm
+    play(client, name="Bob", level="easy", seconds="3")    # 44 wpm
+    games = game.filter_games(game.load_games(), {"name": "Ann", "topic": "", "level": ""})
+    assert game.summarise(games) == {
+        "games": 2, "best_wpm": 22.0, "average_wpm": 16.5, "average_accuracy": 100.0}
+    page = client.get("/progress?name=Ann").get_data(as_text=True)
+    assert "16.5" in page
+    assert "<td>Bob</td>" not in page
+
+
+def test_progress_page_without_games(client):
+    assert "No games here yet" in client.get("/progress").get_data(as_text=True)
+    assert client.get("/progress.png").status_code == 404
+
+
+@pytest.mark.parametrize("theme", ["light", "dark", "nope"])
+def test_progress_chart_is_a_png(client, theme):
+    play(client)
+    resp = client.get(f"/progress.png?theme={theme}")
+    assert resp.mimetype == "image/png"
+    assert resp.data.startswith(b"\x89PNG")

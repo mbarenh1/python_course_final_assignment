@@ -31,6 +31,9 @@
   textarea { width:100%; min-height:120px; font: 18px/1.5 ui-monospace, Consolas, monospace;
              padding:12px; border-radius:8px; border:1px solid var(--line);
              background:var(--bg); color:var(--ink); resize:vertical; }
+  nav.row a { color: var(--accent); }
+  select { padding:7px 10px; border-radius:8px; border:1px solid var(--line);
+           background:var(--bg); color:var(--ink); font-size:15px; margin-left:4px; }
   input[type=text] { padding:8px 10px; border-radius:8px; border:1px solid var(--line);
                      background:var(--bg); color:var(--ink); font-size:15px; }
   button, .btn { padding:9px 18px; border-radius:8px; border:0; background:var(--accent);
@@ -54,6 +57,7 @@
 <main>
   <h1>Yeast &amp; Evolution Typing Game</h1>
   <p class="sub">Type the passage as fast and as accurately as you can.</p>
+  <nav class="row" style="margin:0 0 16px"><a href="/">Play</a><a href="/progress">Progress</a></nav>
   {% block content %}{% endblock %}
 </main>
 </body>

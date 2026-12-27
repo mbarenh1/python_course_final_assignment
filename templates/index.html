@@ -18,12 +18,15 @@
     <input type="hidden" name="topic" value="{{ topic }}">
     <input type="hidden" name="level" value="{{ level }}">
     <input type="hidden" name="seconds" id="seconds" value="0">
+    <input type="hidden" name="slips" id="slips" value="[]">
     <div class="row">
       <div class="live">
         <span>Time <b id="t">0.0</b>s</span>
         <span>Speed <b id="wpm">0</b> wpm</span>
         <span>Progress <b id="pct">0</b>%</span>
+        <span>Mistakes <b id="miss">0</b></span>
       </div>
+      <span class="wrong" id="fix" role="status"></span>
     </div>
     <div class="row">
       <input type="text" name="name" placeholder="Your name (optional)" maxlength="20">
@@ -45,7 +48,15 @@
   const box = document.getElementById("typed");
   const spans = document.querySelectorAll("#passage span");
   const form = document.getElementById("game");
-  let start = null, timer = null;
+  const slips = [];   // every wrong key, as [position, character]
+  let start = null, timer = null, previous = "";
+
+  // How many characters from the start match the passage.
+  function matching(text) {
+    let n = 0;
+    while (n < text.length && text[n] === target[n]) n++;
+    return n;
+  }
 
   function elapsed() { return start ? (performance.now() - start) / 1000 : 0; }
 
@@ -58,20 +69,33 @@
 
   box.addEventListener("paste", e => e.preventDefault());
 
-  box.addEventListener("input", () => {
+  box.addEventListener("input", e => {
     if (!start && box.value.length) { start = performance.now(); timer = setInterval(tick, 100); }
+    // Keep at most one wrong character: nothing after it is accepted until it's deleted.
+    const good = matching(box.value);
+    if (box.value.length > good + 1) box.value = box.value.slice(0, good + 1);
     const v = box.value;
+    const wrong = v.length > good;
+    const deleting = (e.inputType || "").startsWith("delete");
+    if (wrong && !deleting && v !== previous) slips.push([good, v[good]]);
+    previous = v;
+    document.getElementById("miss").textContent = slips.length;
+    document.getElementById("fix").textContent = wrong ? "Delete the red letter to continue" : "";
     spans.forEach((sp, i) => {
       sp.className = i < v.length ? (v[i] === target[i] ? "ok" : "bad") : (i === v.length ? "cur" : "");
     });
-    document.getElementById("pct").textContent = Math.min(100, Math.round(100 * v.length / target.length));
-    if (v.length >= target.length) form.requestSubmit();
+    document.getElementById("pct").textContent = Math.min(100, Math.round(100 * good / target.length));
+    if (v === target) form.requestSubmit();
   });
 
   form.addEventListener("submit", e => {
-    if (!start || !box.value.trim()) { e.preventDefault(); box.focus(); return; }
+    const right = box.value.slice(0, matching(box.value));
+    if (!start || !right.trim()) { e.preventDefault(); box.focus(); return; }
+    // An unfixed wrong letter is already in slips, so don't send it twice.
+    box.value = previous = right;
     clearInterval(timer);
     document.getElementById("seconds").value = elapsed().toFixed(2);
+    document.getElementById("slips").value = JSON.stringify(slips);
   });
 
   spans[0] && (spans[0].className = "cur");

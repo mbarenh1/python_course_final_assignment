@@ -9,9 +9,11 @@
     <div class="stat"><div class="v">{{ res.seconds }}s</div><div class="l">Time</div></div>
   </div>
   <p class="muted">{{ topic|capitalize }}, {{ level }} · {{ res.correct_chars }} of {{ res.chars_typed }} characters correct
+    · {{ res.slips }} mistake{{ "" if res.slips == 1 else "s" }} while typing
     {% if rank <= 10 %}· <b>#{{ rank }} on the high-score table!</b>{% endif %}</p>
   <div class="row">
     <a class="btn" href="/?topic={{ topic }}&level={{ level }}">Play again</a>
+    <a href="{{ url_for('progress', name=name) }}" style="color:var(--accent)">See your progress</a>
   </div>
 </div>
 

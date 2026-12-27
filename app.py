@@ -6,16 +6,21 @@ your speed (words per minute), accuracy, the words you got wrong, and a place
 on the high-score table. Run:  python app.py  and open http://127.0.0.1:5000
 """
 
+import io
 import json
 import random
-from datetime import date
+from datetime import date, datetime
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from flask import Flask, redirect, render_template, request, url_for
+import pandas as pd
+from flask import Flask, Response, redirect, render_template, request, url_for
+from matplotlib.figure import Figure
+from matplotlib.ticker import MaxNLocator
 
 app = Flask(__name__)
 app.config["SCORES_FILE"] = Path(__file__).with_name("scores.json")
+app.config["GAMES_FILE"] = Path(__file__).with_name("games.jsonl")
 
 # ── Passages ──────────────────────────────────────────────────────────────────
 
@@ -124,14 +129,16 @@ def make_passage(topic, level, rng=random):
 
 # ── Scoring ───────────────────────────────────────────────────────────────────
 
-def score(target, typed, seconds):
+def score(target, typed, seconds, slips=()):
     """Compare what was typed with the target passage.
 
     Speed counts 5 characters as one word (the usual typing-test rule).
-    gross_wpm uses everything typed; net_wpm counts only correct characters,
-    so mistakes lower it. Accuracy is the share of characters that line up
-    with the passage, out of the longer of the two texts, so both missing and
-    extra characters cost points.
+    slips are the wrong keys that were corrected along the way, as
+    (position, character) pairs. gross_wpm uses everything typed, slips
+    included; net_wpm counts only correct characters. Accuracy is the share of
+    characters that line up with the passage, out of the longer of the two
+    texts plus the slips, so missing, extra and corrected characters all cost
+    points.
     """
     if seconds <= 0:
         raise ValueError("time must be positive")
@@ -145,12 +152,13 @@ def score(target, typed, seconds):
 
     return {
         "seconds": round(seconds, 1),
-        "chars_typed": len(typed),
+        "chars_typed": len(typed) + len(slips),
+        "slips": len(slips),
         "correct_chars": correct,
-        "accuracy": round(100 * correct / longest, 1),
-        "gross_wpm": round(len(typed) / 5 / minutes, 1),
+        "accuracy": round(100 * correct / (longest + len(slips)), 1),
+        "gross_wpm": round((len(typed) + len(slips)) / 5 / minutes, 1),
         "net_wpm": round(correct / 5 / minutes, 1),
-        "missed_words": missed_words(target, typed),
+        "missed_words": slipped_words(target, slips) + missed_words(target, typed),
     }
 
 
@@ -165,6 +173,34 @@ def missed_words(target, typed):
         for k, word in enumerate(want[i1:i2]):
             mistakes.append((word, typed_part[k] if k < len(typed_part) else ""))
     return mistakes
+
+
+def slipped_words(target, slips):
+    """Words with a corrected mistake, as (expected, typed up to the wrong key) pairs."""
+    words = []
+    for pos, char in slips:
+        # A slip on the space after a word belongs to that word.
+        start = target.rfind(" ", 0, pos) + 1
+        end = target.find(" ", pos)
+        word = target[start:end if end != -1 else len(target)]
+        words.append((word, target[start:pos] + ("␣" if char.isspace() else char)))
+    return words
+
+
+def parse_slips(text, target):
+    """Read the slips sent by the game page (JSON), dropping anything malformed."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return []
+    if not isinstance(data, list):
+        return []
+    return [
+        (item[0], item[1]) for item in data
+        if isinstance(item, list) and len(item) == 2
+        and type(item[0]) is int and 0 <= item[0] < len(target)
+        and isinstance(item[1], str) and item[1]
+    ]
 
 
 def rating(net_wpm, accuracy):
@@ -192,10 +228,15 @@ def load_scores():
         return []
 
 
+def clean_name(name):
+    """The player's name, trimmed to 20 characters, or Anonymous if it's blank."""
+    return (name or "").strip()[:20].strip() or "Anonymous"
+
+
 def add_score(name, level, result, topic="yeast"):
     """Save a result and return the table, best first, plus this result's rank (1-based)."""
     entry = {
-        "name": (name or "Anonymous").strip()[:20] or "Anonymous",
+        "name": clean_name(name),
         "topic": topic,
         "level": level,
         "net_wpm": result["net_wpm"],
@@ -207,6 +248,106 @@ def add_score(name, level, result, topic="yeast"):
     rank = scores.index(entry) + 1
     Path(app.config["SCORES_FILE"]).write_text(json.dumps(scores[:50], indent=2), encoding="utf-8")
     return scores[:10], rank
+
+
+# ── Game history ──────────────────────────────────────────────────────────────
+
+GAME_COLUMNS = ["time", "name", "topic", "level", "seconds", "net_wpm", "gross_wpm", "accuracy", "mistakes"]
+AVERAGE_OVER = 5  # games in the moving average
+
+# Chart colours matching the page's light and dark themes in base.html.
+CHART_THEMES = {
+    "light": {"card": "#ffffff", "ink": "#1f2328", "muted": "#6b7280", "line": "#e5e7eb", "accent": "#2563eb"},
+    "dark": {"card": "#1f2228", "ink": "#e6e6e6", "muted": "#9aa0a6", "line": "#33373e", "accent": "#60a5fa"},
+}
+
+
+def save_game(name, topic, level, result, passage, slips=()):
+    """Add one game to the history file, as one line of JSON.
+
+    mistakes holds every wrong key as an [expected, typed] pair.
+    """
+    game = {
+        "time": datetime.now().isoformat(timespec="seconds"),
+        "name": clean_name(name),
+        "topic": topic,
+        "level": level,
+        "seconds": result["seconds"],
+        "net_wpm": result["net_wpm"],
+        "gross_wpm": result["gross_wpm"],
+        "accuracy": result["accuracy"],
+        "mistakes": [[passage[pos], char] for pos, char in slips],
+    }
+    with open(app.config["GAMES_FILE"], "a", encoding="utf-8") as f:
+        f.write(json.dumps(game) + "\n")
+
+
+def load_games():
+    """Every saved game as a DataFrame, oldest first. Unreadable lines are skipped."""
+    path = Path(app.config["GAMES_FILE"])
+    games = []
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                game = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(game, dict) and all(column in game for column in GAME_COLUMNS):
+                games.append(game)
+    return pd.DataFrame(games, columns=GAME_COLUMNS)
+
+
+def filter_games(games, chosen):
+    """Keep the games that match every filter that is set, e.g. {"level": "easy", "topic": ""}."""
+    for column, value in chosen.items():
+        if value:
+            games = games[games[column] == value]
+    return games
+
+
+def summarise(games):
+    """The headline numbers for the progress page."""
+    return {
+        "games": len(games),
+        "best_wpm": round(games["net_wpm"].max(), 1),
+        "average_wpm": round(games["net_wpm"].mean(), 1),
+        "average_accuracy": round(games["accuracy"].mean(), 1),
+    }
+
+
+def draw_progress(games, theme="light"):
+    """Speed and accuracy for each game, with a moving average, as a PNG image."""
+    colours = CHART_THEMES[theme]
+    numbers = range(1, len(games) + 1)
+    fig = Figure(figsize=(7.8, 5.6), facecolor=colours["card"], layout="constrained")
+    speed, accuracy = fig.subplots(2, 1, sharex=True)
+
+    for ax, column, title in [
+        (speed, "net_wpm", "Speed (net words per minute)"),
+        (accuracy, "accuracy", "Accuracy (%)"),
+    ]:
+        average = games[column].rolling(AVERAGE_OVER, min_periods=1).mean()
+        ax.scatter(numbers, games[column], s=36, color=colours["accent"], alpha=0.45,
+                   linewidths=0, label="Each game", zorder=2, clip_on=False)
+        ax.plot(numbers, average, color=colours["accent"], linewidth=2,
+                label=f"Average of the last {AVERAGE_OVER} games", zorder=3)
+        ax.set_title(title, loc="left", fontsize=11, color=colours["ink"])
+        ax.set_facecolor(colours["card"])
+        ax.grid(axis="y", color=colours["line"], linewidth=0.8)
+        ax.tick_params(colors=colours["muted"], length=0, labelsize=9)
+        ax.spines[:].set_visible(False)
+
+    speed.set_ylim(0, max(games["net_wpm"].max() * 1.15, 10))
+    accuracy.set_ylim(min(games["accuracy"].min() - 5, 80), 100)
+    accuracy.set_xlim(0.5, max(len(games), 5) + 0.5)
+    accuracy.xaxis.set_major_locator(MaxNLocator(integer=True))
+    accuracy.set_xlabel("Game number", color=colours["muted"], fontsize=9)
+    fig.legend(*speed.get_legend_handles_labels(), loc="outside upper left", ncols=2,
+               frameon=False, fontsize=9, labelcolor=colours["muted"])
+
+    image = io.BytesIO()
+    fig.savefig(image, format="png", dpi=160)
+    return image.getvalue()
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
@@ -239,12 +380,43 @@ def result():
     if not passage or not typed.strip() or seconds <= 0:
         return redirect(url_for("index", topic=topic, level=level))
 
-    res = score(passage, typed, seconds)
-    top, rank = add_score(request.form.get("name", ""), level, res, topic)
+    slips = parse_slips(request.form.get("slips", "[]"), passage)
+    res = score(passage, typed, seconds, slips)
+    name = request.form.get("name", "")
+    save_game(name, topic, level, res, passage, slips)
+    top, rank = add_score(name, level, res, topic)
     return render_template(
         "result.html", res=res, topic=topic, level=level, passage=passage,
         verdict=rating(res["net_wpm"], res["accuracy"]), scores=top, rank=rank,
+        name=clean_name(name),
     )
+
+
+def chosen_filters():
+    """The progress page's filters, from the address. Blank means everything."""
+    return {column: request.args.get(column, "") for column in ("name", "topic", "level")}
+
+
+@app.route("/progress")
+def progress():
+    everything = load_games()
+    chosen = chosen_filters()
+    games = filter_games(everything, chosen)
+    return render_template(
+        "progress.html", chosen=chosen, topics=TOPICS, levels=LEVELS,
+        names=sorted(everything["name"].unique(), key=str.lower),
+        summary=summarise(games) if len(games) else None,
+        recent=games.iloc[::-1].head(20).to_dict("records"),
+    )
+
+
+@app.route("/progress.png")
+def progress_chart():
+    games = filter_games(load_games(), chosen_filters())
+    if games.empty:
+        return Response(status=404)
+    theme = "dark" if request.args.get("theme") == "dark" else "light"
+    return Response(draw_progress(games, theme), mimetype="image/png", headers={"Cache-Control": "no-store"})
 
 
 if __name__ == "__main__":

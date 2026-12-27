@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2 style="margin-top:0">Your progress</h2>
+  <form method="get" action="/progress" class="row">
+    {% for label, key, options in [("Player", "name", names), ("Topic", "topic", topics), ("Level", "level", levels)] %}
+    <label>{{ label }}
+      <select name="{{ key }}" onchange="this.form.submit()">
+        <option value="">All</option>
+        {% for o in options %}<option value="{{ o }}" {{ "selected" if o == chosen[key] }}>{{ o }}</option>{% endfor %}
+      </select>
+    </label>
+    {% endfor %}
+    <noscript><button type="submit">Show</button></noscript>
+  </form>
+</div>
+
+{% if summary %}
+<div class="card">
+  <div class="stats">
+    <div class="stat"><div class="v">{{ summary.games }}</div><div class="l">Games played</div></div>
+    <div class="stat"><div class="v">{{ summary.best_wpm }}</div><div class="l">Best net wpm</div></div>
+    <div class="stat"><div class="v">{{ summary.average_wpm }}</div><div class="l">Average net wpm</div></div>
+    <div class="stat"><div class="v">{{ summary.average_accuracy }}%</div><div class="l">Average accuracy</div></div>
+  </div>
+</div>
+
+<div class="card">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="{{ url_for('progress_chart', theme='dark', **chosen) }}">
+    <img src="{{ url_for('progress_chart', **chosen) }}" style="width:100%;height:auto;display:block"
+         alt="Speed and accuracy for each game, oldest to newest. The latest games are in the table below.">
+  </picture>
+</div>
+
+<div class="card">
+  <h2 style="margin-top:0;font-size:18px">Latest games</h2>
+  <table>
+    <tr><th>When</th><th>Name</th><th>Topic</th><th>Level</th><th>Net wpm</th><th>Accuracy</th><th>Mistakes</th></tr>
+    {% for g in recent %}
+    <tr><td class="muted">{{ g.time[:16]|replace("T", " ") }}</td><td>{{ g.name }}</td><td>{{ g.topic }}</td>
+      <td>{{ g.level }}</td><td>{{ g.net_wpm }}</td><td>{{ g.accuracy }}%</td><td>{{ g.mistakes|length }}</td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% else %}
+<div class="card">
+  <p>No games here yet. Play one and it will show up on this page.</p>
+  <a class="btn" href="/">Play</a>
+</div>
+{% endif %}
+{% endblock %}
